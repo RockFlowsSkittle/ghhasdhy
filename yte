@@ -1,10 +1,11 @@
--- Full Rayfield UI integrated with original logic
--- Run in a LocalScript (StarterPlayerScripts recommended)
+-- Combined Rayfield UI + Original Logic (fixed)
+-- Place this as a LocalScript (StarterPlayerScripts recommended).
+-- Make sure you own the place / have permission to run this logic.
 
 -- Boot Rayfield (your provided bootstring)
 local Rayfield = loadstring(game:HttpGet('https://sirius.menu/rayfield'))()
 
--- Create the Rayfield window (your provided config)
+-- Create Rayfield window (your provided config)
 local Window = Rayfield:CreateWindow({
    Name = "Rayfield Example Window",
    Icon = 0,
@@ -37,24 +38,20 @@ local Window = Rayfield:CreateWindow({
    }
 })
 
--- Services
+-- ===== Services =====
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
-local UserInputService = game:GetService("UserInputService")
 local Stats = game:GetService("Stats")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local TextChatService = game:GetService("TextChatService")
 
 local LocalPlayer = Players.LocalPlayer
 local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
-local StarterGui = game:GetService("StarterGui")
 
--- =========================
--- Runtime state (used by logic)
--- =========================
+-- ===== Runtime variables (used by the logic) =====
 local active = false
-local predictionMode = "Velocity" -- "Velocity", "Ping", "Infront HRP", "Infront HRP (Ping Adjust)"
-local aimMode = "Normal"         -- "Normal" or "360"
+local predictionMode = "Velocity"          -- "Velocity", "Ping", "Infront HRP", "Infront HRP (Ping Adjust)"
+local aimMode = "Normal"                  -- "Normal" or "360"
 local spinDuration = 0.5
 local aimDuration = 1.7
 local movementThreshold = 0.5
@@ -64,7 +61,7 @@ local useCustomAnim = false
 local customAnimId = ""
 local autoCoinflip = false
 local coinflipTargetCharge = "3"
-local predictionValue = 4
+local predictionValue = 4  -- numeric prediction used for velocity/infront calculations
 
 -- internal state
 local messageSentThisAim = false
@@ -77,12 +74,125 @@ local prevFlintVisibleAim = false
 local prevFlintVisibleShoot = false
 local loadedCustomAnimTrack = nil
 
--- give UI time to load
-task.wait(0.1)
+-- ===== Helper: Character setup =====
+local function setupCharacter(char)
+    Humanoid = char:WaitForChild("Humanoid")
+    HRP = char:WaitForChild("HumanoidRootPart")
+end
+if LocalPlayer.Character then setupCharacter(LocalPlayer.Character) end
+LocalPlayer.CharacterAdded:Connect(setupCharacter)
 
--- =========================
--- Build Rayfield UI (tabs / sections / controls)
--- =========================
+-- ===== RemoteEvent safe wait =====
+local RemoteEvent = nil
+do
+    local ok, ev = pcall(function()
+        return ReplicatedStorage:WaitForChild("Modules"):WaitForChild("Network"):WaitForChild("RemoteEvent")
+    end)
+    if ok then
+        RemoteEvent = ev
+    else
+        RemoteEvent = nil
+    end
+end
+
+-- ===== Functions reused from original script =====
+
+local function readCoinflipChargesText()
+    local ok, txt = pcall(function()
+        local mainUI = LocalPlayer:FindFirstChild("PlayerGui") and LocalPlayer.PlayerGui:FindFirstChild("MainUI")
+        if not mainUI then return nil end
+        local abil = mainUI:FindFirstChild("AbilityContainer")
+        if not abil then return nil end
+        local coin = abil:FindFirstChild("Reroll")
+        if not coin then return nil end
+        local chargesLabel = coin:FindFirstChild("Charges")
+        if not chargesLabel then return nil end
+        return tostring(chargesLabel.Text)
+    end)
+    if ok then return txt end
+    return nil
+end
+
+local function getPingSeconds()
+    local pingStat = Stats.Network.ServerStatsItem["Data Ping"]
+    if pingStat then
+        return pingStat:GetValue() / 1000
+    end
+    return 0.1
+end
+
+local function getPredictedAimPosPing(targetHRP)
+    local ping = getPingSeconds()
+    local velocity = targetHRP.Velocity
+    if velocity.Magnitude <= movementThreshold then
+        return targetHRP.Position
+    end
+    return targetHRP.Position + (velocity * ping)
+end
+
+local function getPredictedAimPosInfrontHRPPing(targetHRP)
+    local ping = getPingSeconds()
+    local studs = ping * 60
+    if targetHRP.Velocity.Magnitude <= movementThreshold then
+        return targetHRP.Position
+    end
+    return targetHRP.Position + (targetHRP.CFrame.LookVector * studs)
+end
+
+local function isFlintlockVisible()
+    if not LocalPlayer.Character then return false end
+    local flint = LocalPlayer.Character:FindFirstChild("Flintlock", true)
+    if not flint then return false end
+    if not (flint:IsA("BasePart") or flint:IsA("MeshPart") or flint:IsA("UnionOperation")) then
+        flint = flint:FindFirstChildWhichIsA("BasePart", true)
+        if not flint then return false end
+    end
+    if flint.Transparency >= 1 then
+        return false
+    end
+    return true
+end
+
+local aimTargets = {"Slasher", "c00lkidd", "JohnDoe", "1x1x1x1", "Noli", "Sixer", "Guest666"}
+local function getValidTarget()
+    local killersFolder = workspace:FindFirstChild("Players") and workspace.Players:FindFirstChild("Killers")
+    if killersFolder then
+        for _, name in ipairs(aimTargets) do
+            local target = killersFolder:FindFirstChild(name)
+            if target and target:FindFirstChild("HumanoidRootPart") then
+                return target.HumanoidRootPart, target:FindFirstChild("Humanoid")
+            end
+        end
+    end
+    return nil, nil
+end
+
+local function playCustomShootAnim()
+    if not useCustomAnim or not Humanoid then return end
+    local animId = tonumber(customAnimId)
+    if not animId then return end
+    -- ensure Animator exists
+    if not Humanoid:FindFirstChild("Animator") then return end
+    -- stop tracks
+    for _, track in ipairs(Humanoid.Animator:GetPlayingAnimationTracks()) do
+        track:Stop()
+    end
+    -- load and play
+    local anim = Instance.new("Animation")
+    anim.AnimationId = "rbxassetid://" .. tostring(animId)
+    local track = Humanoid.Animator:LoadAnimation(anim)
+    loadedCustomAnimTrack = track
+    track:Play()
+    if track.Looped then
+        delay(1.7, function()
+            if track.IsPlaying then
+                track:Stop()
+            end
+        end)
+    end
+end
+
+-- ===== Rayfield UI building =====
 local mainTab = Window:CreateTab("Main", 4483362458)
 local aimSection = mainTab:CreateSection("Aim Settings")
 local miscSection = mainTab:CreateSection("Misc")
@@ -91,17 +201,17 @@ local coinflipSection = coinflipTab:CreateSection("Coinflip Settings")
 local debugTab = Window:CreateTab("Debug", 4483362458)
 local debugSection = debugTab:CreateSection("State / Quick")
 
--- Chance Aim toggle (binds to 'active')
+-- create UI controls and wire callbacks to runtime vars
+
 local chanceToggle = mainTab:CreateToggle({
     Name = "Chance Aim",
     CurrentValue = active,
     Flag = "ChanceAimToggle",
-    Callback = function(val)
-        active = val
-    end
+    Callback = function(val) active = val end
 })
 
--- Prediction mode dropdown
+local predictionInput = nil -- forward declare so dropdown callback can use it
+
 local predictionDropdown = aimSection:CreateDropdown({
     Name = "Prediction Mode",
     Options = {"Velocity", "Ping", "Infront HRP", "Infront HRP (Ping Adjust)"},
@@ -109,17 +219,14 @@ local predictionDropdown = aimSection:CreateDropdown({
     Flag = "PredictionMode",
     Callback = function(option)
         predictionMode = option
-        -- enable/disable prediction input depending on mode
         if option == "Velocity" then
-            predictionInput:SetDisabled(false)
-            predictionInput:SetValue(tostring(predictionValue))
+            if predictionInput then predictionInput:SetDisabled(false) end
         else
-            predictionInput:SetDisabled(true)
+            if predictionInput then predictionInput:SetDisabled(true) end
         end
     end
 })
 
--- Aim behavior dropdown
 local aimBehaviorDropdown = aimSection:CreateDropdown({
     Name = "Aim Behavior",
     Options = {"Normal", "360"},
@@ -127,16 +234,16 @@ local aimBehaviorDropdown = aimSection:CreateDropdown({
     Flag = "AimBehavior",
     Callback = function(option)
         aimMode = option
-        if aimMode == "360" then
-            spinInput:SetDisabled(false)
+        if option == "360" then
+            if spinInput then spinInput:SetDisabled(false) end
         else
-            spinInput:SetDisabled(true)
+            if spinInput then spinInput:SetDisabled(true) end
         end
     end
 })
 
--- Spin duration (visible in 360)
-local spinInput = aimSection:CreateInput({
+-- spinInput forward declared to handle enabling/disabling
+spinInput = aimSection:CreateInput({
     Name = "Spin Duration (sec)",
     PlaceholderText = "0.5",
     Value = tostring(spinDuration),
@@ -145,11 +252,9 @@ local spinInput = aimSection:CreateInput({
         spinDuration = tonumber(text) or 0.5
     end
 })
--- disable by default unless aimMode is 360
 if aimMode ~= "360" then spinInput:SetDisabled(true) end
 
--- Prediction numeric input (for Velocity)
-local predictionInput = aimSection:CreateInput({
+predictionInput = aimSection:CreateInput({
     Name = "Prediction (velocity studs)",
     PlaceholderText = "4",
     Value = tostring(predictionValue),
@@ -160,7 +265,6 @@ local predictionInput = aimSection:CreateInput({
 })
 if predictionMode ~= "Velocity" then predictionInput:SetDisabled(true) end
 
--- Aim duration (Normal mode)
 local aimDurationInput = aimSection:CreateInput({
     Name = "Aim Duration (sec)",
     PlaceholderText = "1.7",
@@ -171,14 +275,11 @@ local aimDurationInput = aimSection:CreateInput({
     end
 })
 
--- Message when aim toggle + input
 local messageToggle = miscSection:CreateToggle({
     Name = "Message When Aim",
     CurrentValue = messageWhenAim,
     Flag = "MessageWhenAim",
-    Callback = function(val)
-        messageWhenAim = val
-    end
+    Callback = function(val) messageWhenAim = val end
 })
 
 local messageInput = miscSection:CreateInput({
@@ -186,19 +287,14 @@ local messageInput = miscSection:CreateInput({
     PlaceholderText = "Message to send when aiming",
     Value = messageBoxText,
     Flag = "AimMessage",
-    Callback = function(text)
-        messageBoxText = text or ""
-    end
+    Callback = function(text) messageBoxText = text or "" end
 })
 
--- Custom animation toggle + input
 local customAnimToggle = miscSection:CreateToggle({
     Name = "Custom Shoot Anim",
     CurrentValue = useCustomAnim,
     Flag = "CustomAnimToggle",
-    Callback = function(val)
-        useCustomAnim = val
-    end
+    Callback = function(val) useCustomAnim = val end
 })
 
 local customAnimInput = miscSection:CreateInput({
@@ -206,20 +302,14 @@ local customAnimInput = miscSection:CreateInput({
     PlaceholderText = "Animation asset id (numbers only)",
     Value = customAnimId,
     Flag = "CustomAnimId",
-    Callback = function(text)
-        customAnimId = text or ""
-    end
+    Callback = function(text) customAnimId = text or "" end
 })
 
--- Auto coinflip toggle & target dropdown
 local autoCoinflipToggle = coinflipSection:CreateToggle({
     Name = "Auto Coinflip",
     CurrentValue = autoCoinflip,
     Flag = "AutoCoinflip",
-    Callback = function(val)
-        autoCoinflip = val
-        -- show/hide in UI handled via Rayfield; behaviour in logic below reads autoCoinflip
-    end
+    Callback = function(val) autoCoinflip = val end
 })
 
 local coinflipDropdown = coinflipSection:CreateDropdown({
@@ -227,12 +317,9 @@ local coinflipDropdown = coinflipSection:CreateDropdown({
     Options = {"1","2","3"},
     CurrentOption = coinflipTargetCharge,
     Flag = "CoinflipTarget",
-    Callback = function(option)
-        coinflipTargetCharge = option
-    end
+    Callback = function(option) coinflipTargetCharge = option end
 })
 
--- Debug section
 debugSection:CreateLabel("Quick state & debug actions")
 debugSection:CreateButton({
     Name = "Print Local State",
@@ -250,173 +337,32 @@ debugSection:CreateButton({
         print("coinflipTarget:", coinflipTargetCharge)
     end
 })
-debugSection:CreateParagraph({Title="Note", Content="This UI maps to runtime variables used by the aiming and coinflip logic."})
+debugSection:CreateParagraph({Title="Note", Content="This UI maps to the runtime variables used by the aiming and coinflip logic."})
 
--- =========================
--- Original logic (adapted to use the variables above)
--- =========================
-
--- helper to read the charges text safely
-local function readCoinflipChargesText()
-    local ok, txt = pcall(function()
-        local mainUI = LocalPlayer:FindFirstChild("PlayerGui") and LocalPlayer.PlayerGui:FindFirstChild("MainUI")
-        if not mainUI then return nil end
-        local abil = mainUI:FindFirstChild("AbilityContainer")
-        if not abil then return nil end
-        local coin = abil:FindFirstChild("Reroll")
-        if not coin then return nil end
-        local chargesLabel = coin:FindFirstChild("Charges")
-        if not chargesLabel then return nil end
-        return tostring(chargesLabel.Text)
-    end)
-    if ok then return txt end
-    return nil
-end
-
--- remote ref (safe wait)
-local RemoteEvent = nil
-do
-    local ok, ev = pcall(function()
-        return ReplicatedStorage:WaitForChild("Modules"):WaitForChild("Network"):WaitForChild("RemoteEvent")
-    end)
-    if ok then RemoteEvent = ev end
-end
-
--- coinflip routine handled by RenderStepped below
+-- ===== Coinflip loop (uses RemoteEvent if available) =====
 local lastCoinflipTime = 0
-local coinflipCooldown = 0.15 -- seconds between coinflips
+local coinflipCooldown = 0.15
 
 RunService.RenderStepped:Connect(function()
     if autoCoinflip and RemoteEvent then
         local charges = tonumber(readCoinflipChargesText())
         local target = tonumber(coinflipTargetCharge)
-
         if charges and target and charges < target then
             local now = tick()
             if now - lastCoinflipTime >= coinflipCooldown then
                 lastCoinflipTime = now
                 pcall(function()
-                    RemoteEvent:FireServer(table.unpack({
-                        [1] = "UseActorAbility",
-                        [2] = "CoinFlip",
-                    }))
+                    RemoteEvent:FireServer("UseActorAbility", "CoinFlip")
                 end)
             end
         end
     end
 end)
 
--- Character setup helper
-local function setupCharacter(char)
-    Humanoid = char:WaitForChild("Humanoid")
-    HRP = char:WaitForChild("HumanoidRootPart")
-end
-
-if LocalPlayer.Character then
-    setupCharacter(LocalPlayer.Character)
-end
-LocalPlayer.CharacterAdded:Connect(setupCharacter)
-
--- Ping mode function
-local function getPingSeconds()
-    local pingStat = Stats.Network.ServerStatsItem["Data Ping"]
-    if pingStat then
-        return pingStat:GetValue() / 1000
-    end
-    return 0.1
-end
-
--- custom anim playback
-local function playCustomShootAnim()
-    if not useCustomAnim or not Humanoid then return end
-
-    local animId = tonumber(customAnimId)
-    if not animId then return end
-
-    -- stop all current tracks
-    if Humanoid:FindFirstChild("Animator") then
-        for _, track in ipairs(Humanoid.Animator:GetPlayingAnimationTracks()) do
-            track:Stop()
-        end
-    end
-
-    -- load and play
-    local anim = Instance.new("Animation")
-    anim.AnimationId = "rbxassetid://" .. tostring(animId)
-    if not Humanoid:FindFirstChild("Animator") then return end
-    local track = Humanoid:FindFirstChild("Animator"):LoadAnimation(anim)
-    loadedCustomAnimTrack = track
-    track:Play()
-
-    if track.Looped then
-        delay(1.7, function()
-            if track.IsPlaying then
-                track:Stop()
-            end
-        end)
-    end
-end
-
--- Prediction helpers
-local function getPredictedAimPosPing(targetHRP, killerHumanoid)
-    local ping = getPingSeconds()
-    local velocity = targetHRP.Velocity
-
-    if velocity.Magnitude <= movementThreshold then
-        return targetHRP.Position
-    end
-
-    return targetHRP.Position + (velocity * ping)
-end
-
-local function getPredictedAimPosInfrontHRPPing(targetHRP)
-    local ping = getPingSeconds()
-    local studs = ping * 60
-
-    if targetHRP.Velocity.Magnitude <= movementThreshold then
-        return targetHRP.Position
-    end
-
-    return targetHRP.Position + (targetHRP.CFrame.LookVector * studs)
-end
-
--- Flintlock visibility check
-local function isFlintlockVisible()
-    if not LocalPlayer.Character then return false end
-    local flint = LocalPlayer.Character:FindFirstChild("Flintlock", true)
-    if not flint then return false end
-
-    if not (flint:IsA("BasePart") or flint:IsA("MeshPart") or flint:IsA("UnionOperation")) then
-        flint = flint:FindFirstChildWhichIsA("BasePart", true)
-        if not flint then return false end
-    end
-
-    if flint.Transparency >= 1 then
-        return false
-    end
-    return true
-end
-
--- Target selection helper (keeps your original target list)
-local aimTargets = {"Slasher", "c00lkidd", "JohnDoe", "1x1x1x1", "Noli", "Sixer", "Guest666"}
-local function getValidTarget()
-    local killersFolder = workspace:FindFirstChild("Players") and workspace.Players:FindFirstChild("Killers")
-    if killersFolder then
-        for _, name in ipairs(aimTargets) do
-            local target = killersFolder:FindFirstChild(name)
-            if target and target:FindFirstChild("HumanoidRootPart") then
-                return target.HumanoidRootPart, target:FindFirstChild("Humanoid")
-            end
-        end
-    end
-    return nil, nil
-end
-
--- Main aiming loop (reads from UI-updated variables)
+-- ===== Main aiming loop =====
 RunService.RenderStepped:Connect(function()
     if not active or not Humanoid or not HRP then return end
 
-    -- EDGE DETECTION: only set the trigger when Flintlock becomes visible (false -> true)
     local isVisible = isFlintlockVisible()
     if isVisible and not prevFlintVisibleAim and not aiming then
         lastTriggerTime = tick()
@@ -428,20 +374,16 @@ RunService.RenderStepped:Connect(function()
         local elapsed = tick() - lastTriggerTime
 
         if aimMode == "360" then
-            -- Phase 1: spin for spinDuration
             if elapsed <= spinDuration then
-                local spinProgress = elapsed / spinDuration
+                local spinProgress = elapsed / math.max(spinDuration, 0.0001)
                 local spinAngle = math.rad(360 * spinProgress)
                 HRP.CFrame = CFrame.new(HRP.Position) * CFrame.Angles(0, spinAngle, 0)
-
-            -- Phase 2: short aim (0.7s)
             elseif elapsed <= spinDuration + 0.7 then
                 if not originalWS then
                     originalWS = Humanoid.WalkSpeed
                     originalJP = Humanoid.JumpPower
                     originalAutoRotate = Humanoid.AutoRotate
                 end
-
                 Humanoid.AutoRotate = false
                 HRP.AssemblyAngularVelocity = Vector3.zero
 
@@ -449,7 +391,7 @@ RunService.RenderStepped:Connect(function()
                 if targetHRP then
                     local aimPos
                     if predictionMode == "Ping" then
-                        aimPos = getPredictedAimPosPing(targetHRP, killerHumanoid)
+                        aimPos = getPredictedAimPosPing(targetHRP)
                     elseif predictionMode == "Infront HRP" then
                         local studs = tonumber(predictionValue) or 0
                         if targetHRP.Velocity.Magnitude > movementThreshold then
@@ -459,7 +401,7 @@ RunService.RenderStepped:Connect(function()
                         end
                     elseif predictionMode == "Infront HRP (Ping Adjust)" then
                         aimPos = getPredictedAimPosInfrontHRPPing(targetHRP)
-                    else -- Velocity
+                    else -- Velocity mode
                         local prediction = tonumber(predictionValue) or 0
                         if targetHRP.Velocity.Magnitude <= movementThreshold then
                             aimPos = targetHRP.Position
@@ -474,9 +416,7 @@ RunService.RenderStepped:Connect(function()
                         HRP.CFrame = CFrame.new(HRP.Position) * CFrame.Angles(0, yRot, 0)
                     end
                 end
-
             else
-                -- Done with spin + aim
                 aiming = false
                 if originalWS and originalJP and originalAutoRotate ~= nil then
                     Humanoid.WalkSpeed = originalWS
@@ -485,7 +425,6 @@ RunService.RenderStepped:Connect(function()
                     originalWS, originalJP, originalAutoRotate = nil, nil, nil
                 end
             end
-
         else -- Normal mode
             if elapsed <= aimDuration then
                 if not originalWS then
@@ -493,7 +432,6 @@ RunService.RenderStepped:Connect(function()
                     originalJP = Humanoid.JumpPower
                     originalAutoRotate = Humanoid.AutoRotate
                 end
-
                 Humanoid.AutoRotate = false
                 HRP.AssemblyAngularVelocity = Vector3.zero
 
@@ -501,7 +439,7 @@ RunService.RenderStepped:Connect(function()
                 if targetHRP then
                     local aimPos
                     if predictionMode == "Ping" then
-                        aimPos = getPredictedAimPosPing(targetHRP, killerHumanoid)
+                        aimPos = getPredictedAimPosPing(targetHRP)
                     elseif predictionMode == "Infront HRP" then
                         local studs = tonumber(predictionValue) or 0
                         if targetHRP.Velocity.Magnitude > movementThreshold then
@@ -539,7 +477,7 @@ RunService.RenderStepped:Connect(function()
     end
 end)
 
--- Shooting loop (message + custom anim playback)
+-- ===== Shooting loop: message + custom animation playback =====
 RunService.RenderStepped:Connect(function()
     local isVisible = isFlintlockVisible()
     if isVisible and not prevFlintVisibleShoot and not shooting then
@@ -547,9 +485,7 @@ RunService.RenderStepped:Connect(function()
         shooting = true
         messageSentThisAim = false
         if messageWhenAim then
-            local ok, channel = pcall(function()
-                return TextChatService.TextChannels.RBXGeneral
-            end)
+            local ok, channel = pcall(function() return TextChatService.TextChannels.RBXGeneral end)
             if ok and channel then
                 pcall(function()
                     channel:SendAsync(messageBoxText or "")
@@ -568,4 +504,5 @@ RunService.RenderStepped:Connect(function()
     end
 end)
 
--- End of script
+-- ===== Done =====
+print("Rayfield UI + logic script loaded (fixed).")
